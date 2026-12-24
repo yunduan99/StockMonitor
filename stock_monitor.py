@@ -682,12 +682,15 @@ class StockOverlay(QWidget):
     HORIZONTAL_PADDING = 8
     VERTICAL_PADDING = 5
     COLUMN_GAP = 10
-    RESIZE_MARGIN = 12
+    RESIZE_MARGIN = 4
     WM_NCHITTEST = 0x0084
     WM_NCLBUTTONDOWN = 0x00A1
     WM_MOUSEACTIVATE = 0x0021
     GWL_STYLE = -16
+    GWL_EXSTYLE = -20
     WS_THICKFRAME = 0x00040000
+    WS_EX_TRANSPARENT = 0x00000020
+    WS_EX_NOACTIVATE = 0x08000000
     HTLEFT = 10
     HTRIGHT = 11
     HTTOP = 12
@@ -735,6 +738,7 @@ class StockOverlay(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, False)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, False)
         self.setAutoFillBackground(False)
         transparent_palette = self.palette()
         transparent_palette.setColor(QPalette.ColorRole.Window, QColor(0, 0, 0, 0))
@@ -753,6 +757,7 @@ class StockOverlay(QWidget):
 
         self._refresh_geometry()
         self._move_to_initial_position()
+        self._disable_click_through_style()
 
         self.poll_timer = QTimer(self)
         self.poll_timer.timeout.connect(self.fetch_quotes)
@@ -780,6 +785,25 @@ class StockOverlay(QWidget):
             debug_log(f"WS_THICKFRAME enabled hwnd={int(self.winId())}")
         except Exception:
             debug_log(f"WS_THICKFRAME setup failed: {traceback.format_exc()}")
+
+    def _disable_click_through_style(self) -> None:
+        """Ensure the native window accepts mouse input over its full area."""
+        try:
+            hwnd = wintypes.HWND(int(self.winId()))
+            USER32.GetWindowLongPtrW.argtypes = (wintypes.HWND, ctypes.c_int)
+            USER32.GetWindowLongPtrW.restype = ctypes.c_ssize_t
+            USER32.SetWindowLongPtrW.argtypes = (wintypes.HWND, ctypes.c_int, ctypes.c_ssize_t)
+            USER32.SetWindowLongPtrW.restype = ctypes.c_ssize_t
+            ex_style = int(USER32.GetWindowLongPtrW(hwnd, self.GWL_EXSTYLE))
+            cleared = ex_style & ~(self.WS_EX_TRANSPARENT | self.WS_EX_NOACTIVATE)
+            if cleared != ex_style:
+                USER32.SetWindowLongPtrW(hwnd, self.GWL_EXSTYLE, cleared)
+            debug_log(
+                f"Click-through disabled hwnd={int(self.winId())} "
+                f"exstyle_before=0x{ex_style:X} exstyle_after=0x{cleared:X}"
+            )
+        except Exception:
+            debug_log(f"Click-through style setup failed: {traceback.format_exc()}")
 
     def enforce_topmost(self) -> None:
         """Re-apply native TOPMOST state for full-screen cloud desktop sessions."""
@@ -945,6 +969,10 @@ class StockOverlay(QWidget):
 
     def paintEvent(self, event: QPaintEvent) -> None:
         painter = QPainter(self)
+        # Windows skips zero-alpha pixels when hit-testing layered windows.
+        painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
+        painter.fillRect(self.rect(), QColor(0, 0, 0, 1))
+        painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
         painter.setRenderHint(QPainter.RenderHint.TextAntialiasing)
         painter.setFont(self._font)
         metrics = QFontMetrics(self._font)
@@ -974,7 +1002,7 @@ class StockOverlay(QWidget):
         if event.button() == Qt.MouseButton.LeftButton:
             self.setFocus(Qt.FocusReason.MouseFocusReason)
             local_y = event.position().toPoint().y()
-            if local_y <= self.RESIZE_MARGIN:
+            if local_y < self.RESIZE_MARGIN:
                 self._resize_edge = "top"
                 self._resize_start_global = event.globalPosition().toPoint()
                 self._resize_start_geometry = self.geometry()
@@ -1018,7 +1046,7 @@ class StockOverlay(QWidget):
             event.accept()
             return
         local_y = event.position().toPoint().y()
-        if local_y <= self.RESIZE_MARGIN or local_y >= self.height() - self.RESIZE_MARGIN:
+        if local_y < self.RESIZE_MARGIN or local_y >= self.height() - self.RESIZE_MARGIN:
             self.setCursor(Qt.CursorShape.SizeVerCursor)
         else:
             self.setCursor(Qt.CursorShape.ArrowCursor)
